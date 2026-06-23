@@ -161,6 +161,7 @@ enum AppTab: Hashable {
     case history
     case create
     case insights
+    case code
     case profile
 }
 

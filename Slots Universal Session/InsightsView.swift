@@ -12,29 +12,96 @@ struct CategoryMetric: Identifiable {
 }
 
 struct BankrollPoint: Identifiable {
-    let id: UUID
-    let date: Date
+    let id: String
+    let label: String
+    let order: Int
     let value: Double
 }
 
-private enum InsightsPeriod: Int {
+private struct TimeOfDayMetric: Identifiable {
+    let period: TimeOfDayPeriod
+    let duration: TimeInterval
+    let percentage: Double
+
+    var id: TimeOfDayPeriod { period }
+}
+
+private enum InsightsPeriod: Int, CaseIterable {
     case week
     case month
+    case year
+
+    var title: String {
+        switch self {
+        case .week: "Week"
+        case .month: "Month"
+        case .year: "Year"
+        }
+    }
+
+    var dayCount: Int {
+        switch self {
+        case .week: 7
+        case .month: 30
+        case .year: 365
+        }
+    }
+}
+
+private enum TimeOfDayPeriod: String, CaseIterable {
+    case morning = "Morning"
+    case day = "Day"
+    case evening = "Evening"
+    case night = "Night"
+
+    var color: Color {
+        switch self {
+        case .morning: Color(red: 1, green: 0.41, blue: 0.22)
+        case .day: Color(red: 0.95, green: 0.8, blue: 0)
+        case .evening: AppTheme.red
+        case .night: AppTheme.purple
+        }
+    }
+
+    var legend: String {
+        switch self {
+        case .morning: "Morning"
+        case .day: "Day"
+        case .evening: "Evening"
+        case .night: "Night"
+        }
+    }
+
+    static func from(_ date: Date) -> TimeOfDayPeriod {
+        let hour = Calendar.current.component(.hour, from: date)
+        switch hour {
+        case 6..<12: return .morning
+        case 12..<18: return .day
+        case 18..<24: return .evening
+        default: return .night
+        }
+    }
 }
 
 struct InsightsView: View {
     @Environment(AppStore.self) private var store
     @State private var period = InsightsPeriod.week.rawValue
-    @State private var bankrollCategory: GameCategory?
 
     private var selectedPeriod: InsightsPeriod {
         InsightsPeriod(rawValue: period) ?? .week
     }
 
     private var filteredSessions: [GamingSession] {
-        let days = selectedPeriod == .week ? 7 : 30
-        let threshold = Calendar.current.date(byAdding: .day, value: -days, to: Date()) ?? .distantPast
+        let threshold = Calendar.current.date(
+            byAdding: .day,
+            value: -selectedPeriod.dayCount,
+            to: Date()
+        ) ?? .distantPast
         return store.sessions.filter { $0.startedAt >= threshold }
+    }
+
+    private var sortedSessions: [GamingSession] {
+        filteredSessions.sorted { $0.startedAt > $1.startedAt }
     }
 
     private var categoryMetrics: [CategoryMetric] {
@@ -49,10 +116,13 @@ struct InsightsView: View {
         }
     }
 
+    private var totalProfit: Double {
+        filteredSessions.reduce(0) { $0 + $1.profit }
+    }
+
     private var overallROI: Double {
         let bankroll = filteredSessions.reduce(0) { $0 + $1.startingBankroll }
-        let profit = filteredSessions.reduce(0) { $0 + $1.profit }
-        return bankroll > 0 ? profit / bankroll * 100 : 0
+        return bankroll > 0 ? totalProfit / bankroll * 100 : 0
     }
 
     private var averageMinutes: Int {
@@ -60,23 +130,54 @@ struct InsightsView: View {
         return Int(filteredSessions.reduce(0) { $0 + $1.duration } / Double(filteredSessions.count) / 60)
     }
 
-    private var compliance: Double {
-        guard !filteredSessions.isEmpty else { return 0 }
-        let compliant = filteredSessions.filter(\.compliedWithLimits).count
-        return Double(compliant) / Double(filteredSessions.count) * 100
+    private var stopLossPercent: Int {
+        percentOfSessions { $0.endReason == .stopLoss }
+    }
+
+    private var takeProfitPercent: Int {
+        percentOfSessions { $0.endReason == .takeProfit }
+    }
+
+    private var tiltEvents: Int {
+        filteredSessions.filter(\.limitAcknowledged).count
+    }
+
+    private var winStreak: Int {
+        streak { $0.profit > 0 }
+    }
+
+    private var lossStreak: Int {
+        streak { $0.profit < 0 }
+    }
+
+    private var timeOfDayMetrics: [TimeOfDayMetric] {
+        let durations = Dictionary(grouping: filteredSessions) { session in
+            TimeOfDayPeriod.from(session.startedAt)
+        }
+        .mapValues { sessions in
+            sessions.reduce(0) { $0 + $1.duration }
+        }
+        let total = max(durations.values.reduce(0, +), 1)
+
+        return TimeOfDayPeriod.allCases.map { period in
+            let duration = durations[period] ?? 0
+            return TimeOfDayMetric(
+                period: period,
+                duration: duration,
+                percentage: duration / total * 100
+            )
+        }
     }
 
     private var bankrollPoints: [BankrollPoint] {
-        filteredSessions
-            .filter { bankrollCategory == nil || $0.category == bankrollCategory }
-            .sorted { $0.startedAt < $1.startedAt }
-            .map {
-                BankrollPoint(
-                    id: $0.id,
-                    date: $0.startedAt,
-                    value: $0.currentBalance
-                )
-            }
+        switch selectedPeriod {
+        case .week:
+            return weekdayBankrollPoints()
+        case .month:
+            return dailyBankrollPoints()
+        case .year:
+            return monthlyBankrollPoints()
+        }
     }
 
     var body: some View {
@@ -94,213 +195,345 @@ struct InsightsView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
-                        Picker("Period", selection: $period) {
-                            Text("Week").tag(InsightsPeriod.week.rawValue)
-                            Text("Month").tag(InsightsPeriod.month.rawValue)
-                        }
-                        .pickerStyle(.segmented)
+                        header
+                        periodPicker
+                        keyPerformanceGrid
 
-                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())]) {
-                            insightMetric("Total Sessions", "\(filteredSessions.count)", "person.2", AppTheme.cyan)
-                            insightMetric("Overall ROI", percent(overallROI), "arrow.up.right", overallROI >= 0 ? AppTheme.green : AppTheme.red)
-                            insightMetric("Avg Session", "\(averageMinutes) min", "clock", AppTheme.purple)
-                            insightMetric("Compliance", "\(Int(compliance))%", "checkmark.shield", .white)
-                        }
-
-                        ROICategoryChartCard(metrics: categoryMetrics)
-                        TimeDistributionChartCard(metrics: categoryMetrics)
-                        BankrollTrendChartCard(
-                            points: bankrollPoints,
-                            period: selectedPeriod,
-                            selectedCategory: $bankrollCategory
-                        )
+                        ROICategoryChartCard(metrics: categoryMetrics, chartNumber: 1)
+                        TimeDistributionChartCard(metrics: categoryMetrics, chartNumber: 2)
+                        PlayingTimeChartCard(metrics: timeOfDayMetrics, chartNumber: 3)
+                        BankrollTrendChartCard(points: bankrollPoints, period: selectedPeriod, chartNumber: 4)
                     }
-                    .padding()
+                    .padding(.horizontal, 20)
+                    .padding(.top, 28)
+                    .padding(.bottom, 32)
                     .padding(.top, store.activeSession == nil ? 0 : 44)
                 }
             }
         }
-        .navigationTitle("Universal Insights")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .navigationBar)
     }
 
-    private func insightMetric(_ title: String, _ value: String, _ icon: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label(title, systemImage: icon)
-                .font(.caption)
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("UNIVERSAL INSIGHTS")
+                .font(.caption.weight(.medium))
+                .tracking(3)
                 .foregroundStyle(AppTheme.secondaryText)
+            Text("Performance Analytics")
+                .font(.title2.bold())
+                .foregroundStyle(.white)
+            Text("Weekly · Monthly · Yearly")
+                .font(.subheadline)
+                .foregroundStyle(AppTheme.secondaryText)
+        }
+    }
+
+    private var periodPicker: some View {
+        HStack(spacing: 0) {
+            ForEach(InsightsPeriod.allCases, id: \.rawValue) { item in
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        period = item.rawValue
+                    }
+                } label: {
+                    Text(item.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(selectedPeriod == item ? .white : AppTheme.secondaryText)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background {
+                            if selectedPeriod == item {
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(AppTheme.red)
+                                    .shadow(color: AppTheme.red.opacity(0.45), radius: 12)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(AppTheme.surface.opacity(0.92))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var keyPerformanceGrid: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("KEY PERFORMANCE")
+                .font(.caption.weight(.medium))
+                .tracking(3)
+                .foregroundStyle(AppTheme.secondaryText)
+
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 8),
+                    GridItem(.flexible(), spacing: 8),
+                    GridItem(.flexible(), spacing: 8)
+                ],
+                spacing: 8
+            ) {
+                insightMetric("\(filteredSessions.count)", "Total Sessions")
+                insightMetric("\(averageMinutes)m", "Avg Session Time")
+                insightMetric(percent(overallROI), "ROI", valueColor: overallROI >= 0 ? AppTheme.green : AppTheme.red)
+                insightMetric(totalProfit.signedCurrencyText, "Net Result", valueColor: totalProfit >= 0 ? AppTheme.green : AppTheme.red)
+                insightMetric("\(stopLossPercent)%", "Stop Loss %")
+                insightMetric("\(takeProfitPercent)%", "Take Profit %")
+                insightMetric("\(tiltEvents)", "Tilt Events")
+                insightMetric("\(winStreak)", "Win Streak")
+                insightMetric("\(lossStreak)", "Loss Streak")
+            }
+        }
+    }
+
+    private func insightMetric(
+        _ value: String,
+        _ title: String,
+        valueColor: Color = .white
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             Text(value)
-                .font(.title2.monospaced())
-                .foregroundStyle(color)
+                .font(.callout.monospaced().weight(.semibold))
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(AppTheme.secondaryText)
+                .lineLimit(2)
+                .minimumScaleFactor(0.75)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding()
-        .background(AppTheme.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .frame(height: 60)
+        .padding(.horizontal, 10)
+        .background(AppTheme.surface.opacity(0.95))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(.white.opacity(0.08))
+        }
     }
 
     private func percent(_ value: Double) -> String {
         let prefix = value > 0 ? "+" : ""
         return prefix + value.formatted(.number.precision(.fractionLength(1))) + "%"
     }
+
+    private func percentOfSessions(_ matches: (GamingSession) -> Bool) -> Int {
+        guard !filteredSessions.isEmpty else { return 0 }
+        let count = filteredSessions.filter(matches).count
+        return Int((Double(count) / Double(filteredSessions.count) * 100).rounded())
+    }
+
+    private func streak(_ matches: (GamingSession) -> Bool) -> Int {
+        var count = 0
+        for session in sortedSessions {
+            guard matches(session) else { break }
+            count += 1
+        }
+        return count
+    }
+
+    private func weekdayBankrollPoints() -> [BankrollPoint] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let days = (0..<7).compactMap { offset in
+            calendar.date(byAdding: .day, value: offset - 6, to: today)
+        }
+
+        return days.enumerated().map { index, day in
+            let nextDay = calendar.date(byAdding: .day, value: 1, to: day) ?? day
+            let value = filteredSessions
+                .filter { $0.startedAt >= day && $0.startedAt < nextDay }
+                .sorted { $0.startedAt < $1.startedAt }
+                .last?
+                .currentBalance ?? 0
+            return BankrollPoint(
+                id: "week-\(index)",
+                label: day.formatted(.dateTime.weekday(.abbreviated)),
+                order: index,
+                value: value
+            )
+        }
+    }
+
+    private func dailyBankrollPoints() -> [BankrollPoint] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let days = (0..<30).compactMap { offset in
+            calendar.date(byAdding: .day, value: offset - 29, to: today)
+        }
+
+        return days.enumerated().compactMap { index, day in
+            let nextDay = calendar.date(byAdding: .day, value: 1, to: day) ?? day
+            guard let session = filteredSessions
+                .filter({ $0.startedAt >= day && $0.startedAt < nextDay })
+                .sorted(by: { $0.startedAt < $1.startedAt })
+                .last
+            else { return nil }
+
+            return BankrollPoint(
+                id: "month-\(index)",
+                label: day.formatted(.dateTime.day()),
+                order: index,
+                value: session.currentBalance
+            )
+        }
+    }
+
+    private func monthlyBankrollPoints() -> [BankrollPoint] {
+        let calendar = Calendar.current
+        let currentMonth = calendar.dateInterval(of: .month, for: Date())?.start ?? Date()
+        let months = (0..<12).compactMap { offset in
+            calendar.date(byAdding: .month, value: offset - 11, to: currentMonth)
+        }
+
+        return months.enumerated().map { index, month in
+            let nextMonth = calendar.date(byAdding: .month, value: 1, to: month) ?? month
+            let value = filteredSessions
+                .filter { $0.startedAt >= month && $0.startedAt < nextMonth }
+                .sorted { $0.startedAt < $1.startedAt }
+                .last?
+                .currentBalance ?? 0
+            return BankrollPoint(
+                id: "year-\(index)",
+                label: month.formatted(.dateTime.month(.abbreviated)),
+                order: index,
+                value: value
+            )
+        }
+    }
 }
 
 private struct AnalyticsChartCard<Content: View>: View {
+    let number: Int
     let title: String
-    var trailing: AnyView?
     let content: Content
 
     init(
+        number: Int,
         title: String,
-        trailing: AnyView? = nil,
         @ViewBuilder content: () -> Content
     ) {
+        self.number = number
         self.title = title
-        self.trailing = trailing
         self.content = content()
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                Spacer()
-                trailing
-            }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("CHART \(number)")
+                .font(.caption2.weight(.medium))
+                .tracking(3)
+                .foregroundStyle(AppTheme.secondaryText)
+            Text(title)
+                .font(.headline.weight(.semibold))
+                .foregroundStyle(.white)
             content
         }
-        .padding(20)
-        .background {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(AppTheme.surface.opacity(0.82))
-                .overlay {
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.45, green: 0.34, blue: 0.98).opacity(0.27),
-                            Color(red: 0.75, green: 0.39, blue: 0.95).opacity(0.22),
-                            Color(red: 0.32, green: 0.82, blue: 0.91).opacity(0.24)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                }
-                .overlay {
-                    LinearGradient(
-                        colors: [.white.opacity(0.07), .clear],
-                        startPoint: .top,
-                        endPoint: .center
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                }
-        }
+        .padding(16)
+        .background(AppTheme.surface.opacity(0.96))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(.white.opacity(0.18), lineWidth: 0.8)
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(.white.opacity(0.08))
         }
-        .shadow(color: AppTheme.purple.opacity(0.24), radius: 20, y: 5)
-        .shadow(color: AppTheme.cyan.opacity(0.16), radius: 14, y: 8)
-        .padding(.vertical, 4)
     }
 }
 
 private struct ROICategoryChartCard: View {
     let metrics: [CategoryMetric]
+    let chartNumber: Int
 
     private var scale: ChartScale {
         ChartScale.roi(values: metrics.map(\.roi))
     }
 
     var body: some View {
-        AnalyticsChartCard(title: "ROI by Category") {
+        AnalyticsChartCard(number: chartNumber, title: "ROI by Category") {
             Chart(metrics) { item in
                 BarMark(
                     x: .value("Category", item.category.title),
                     y: .value("ROI", item.roi),
-                    width: .ratio(0.72)
+                    width: .ratio(0.45)
                 )
-                .foregroundStyle(item.roi >= 0 ? AppTheme.green : AppTheme.red)
+                .foregroundStyle(categoryAnalyticsColor(item.category, isNegative: item.roi < 0))
                 .cornerRadius(7)
             }
             .chartYScale(domain: scale.lower...scale.upper)
             .chartYAxis {
                 AxisMarks(position: .leading, values: scale.marks) { value in
-                    AxisGridLine()
-                        .foregroundStyle(.clear)
-                    AxisTick()
-                        .foregroundStyle(.white.opacity(0.55))
+                    AxisGridLine().foregroundStyle(.clear)
+                    AxisTick().foregroundStyle(.white.opacity(0.22))
                     AxisValueLabel {
                         if let number = value.as(Double.self) {
-                            Text(number.formatted(.number.precision(.fractionLength(0))))
+                            Text(number.formatted(.number.precision(.fractionLength(0))) + "%")
                         }
                     }
-                    .foregroundStyle(.white.opacity(0.72))
+                    .foregroundStyle(AppTheme.secondaryText)
                     .font(.caption2)
                 }
             }
             .chartXAxis {
-                AxisMarks(values: GameCategory.allCases.map(\.title)) { value in
-                    AxisGridLine()
-                        .foregroundStyle(.clear)
-                    AxisTick()
-                        .foregroundStyle(.white.opacity(0.5))
+                AxisMarks(values: GameCategory.allCases.map(\.title)) {
+                    AxisGridLine().foregroundStyle(.clear)
+                    AxisTick().foregroundStyle(.clear)
                     AxisValueLabel()
-                        .foregroundStyle(.white.opacity(0.72))
+                        .foregroundStyle(AppTheme.secondaryText)
                         .font(.caption2)
                 }
             }
-            .chartPlotStyle { plot in
-                plot
-                    .background(.clear)
-            }
-            .frame(height: 190)
+            .chartPlotStyle { $0.background(.clear) }
+            .frame(height: 180)
         }
     }
 }
 
 private struct TimeDistributionChartCard: View {
     let metrics: [CategoryMetric]
+    let chartNumber: Int
 
     private var totalDuration: TimeInterval {
         metrics.reduce(0) { $0 + $1.duration }
     }
 
     var body: some View {
-        AnalyticsChartCard(title: "Time Distribution") {
+        AnalyticsChartCard(number: chartNumber, title: "Time Distribution") {
             if totalDuration > 0 {
-                HStack(spacing: 22) {
+                HStack(spacing: 18) {
                     Chart(metrics) { item in
                         SectorMark(
                             angle: .value("Duration", item.duration),
-                            innerRadius: .ratio(0.58),
-                            angularInset: 1
+                            innerRadius: .ratio(0.56),
+                            angularInset: 2
                         )
-                        .foregroundStyle(AppTheme.categoryColor(item.category))
-                        .cornerRadius(2)
+                        .foregroundStyle(categoryAnalyticsColor(item.category))
                     }
                     .chartLegend(.hidden)
-                    .frame(width: 150, height: 150)
+                    .frame(width: 158, height: 158)
 
-                    VStack(spacing: 11) {
+                    VStack(spacing: 13) {
                         ForEach(metrics) { item in
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(AppTheme.categoryColor(item.category))
-                                    .frame(width: 11, height: 11)
-                                Text(item.category.title)
-                                    .foregroundStyle(.white.opacity(0.72))
-                                Spacer(minLength: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 7) {
+                                    Circle()
+                                        .fill(categoryAnalyticsColor(item.category))
+                                        .frame(width: 8, height: 8)
+                                    Text(item.category.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                }
                                 Text(percentage(for: item.duration))
-                                    .font(.caption.monospacedDigit().weight(.semibold))
-                                    .foregroundStyle(.white)
+                                    .font(.caption2)
+                                    .foregroundStyle(AppTheme.secondaryText)
+                                    .padding(.leading, 15)
                             }
-                            .font(.caption)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    .frame(maxWidth: .infinity)
                 }
-                .frame(height: 170)
+                .frame(height: 184)
             } else {
                 chartEmptyState("No tracked session time for this period.")
             }
@@ -312,138 +545,126 @@ private struct TimeDistributionChartCard: View {
     }
 }
 
+private struct PlayingTimeChartCard: View {
+    let metrics: [TimeOfDayMetric]
+    let chartNumber: Int
+
+    var body: some View {
+        AnalyticsChartCard(number: chartNumber, title: "Playing Time by Period") {
+            HStack(spacing: 6) {
+                Text("🌅 Morning · ☀️ Day · 🌇 Evening · 🌙 Night")
+                    .font(.caption2)
+                    .foregroundStyle(AppTheme.secondaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.78)
+            }
+
+            Chart(metrics) { item in
+                BarMark(
+                    x: .value("Period", item.period.rawValue),
+                    y: .value("Time", item.percentage),
+                    width: .ratio(0.44)
+                )
+                .foregroundStyle(item.period.color)
+                .cornerRadius(7)
+            }
+            .chartYScale(domain: 0...max(60, roundedPercentUpper(metrics.map(\.percentage))))
+            .chartYAxis {
+                AxisMarks(position: .leading, values: .automatic(desiredCount: 5)) { value in
+                    AxisGridLine().foregroundStyle(.clear)
+                    AxisTick().foregroundStyle(.clear)
+                    AxisValueLabel {
+                        if let number = value.as(Double.self) {
+                            Text(number.formatted(.number.precision(.fractionLength(0))) + "%")
+                        }
+                    }
+                    .foregroundStyle(AppTheme.secondaryText)
+                    .font(.caption2)
+                }
+            }
+            .chartXAxis {
+                AxisMarks(values: TimeOfDayPeriod.allCases.map(\.rawValue)) {
+                    AxisGridLine().foregroundStyle(.clear)
+                    AxisTick().foregroundStyle(.clear)
+                    AxisValueLabel()
+                        .foregroundStyle(AppTheme.secondaryText)
+                        .font(.caption2)
+                }
+            }
+            .chartPlotStyle { $0.background(.clear) }
+            .frame(height: 168)
+        }
+    }
+}
+
 private struct BankrollTrendChartCard: View {
     let points: [BankrollPoint]
     let period: InsightsPeriod
-    @Binding var selectedCategory: GameCategory?
+    let chartNumber: Int
 
     private var scale: ChartScale {
         ChartScale.bankroll(values: points.map(\.value))
     }
 
     var body: some View {
-        AnalyticsChartCard(
-            title: "Bankroll Trend",
-            trailing: AnyView(categoryMenu)
-        ) {
-            if points.isEmpty {
-                chartEmptyState("No sessions match this game filter.")
-            } else {
+        AnalyticsChartCard(number: chartNumber, title: "Bankroll Trend") {
+            if points.contains(where: { $0.value > 0 }) {
                 Chart(points) { point in
+                    AreaMark(
+                        x: .value("Period", point.label),
+                        y: .value("Balance", point.value)
+                    )
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [AppTheme.green.opacity(0.32), AppTheme.green.opacity(0.03)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
                     LineMark(
-                        x: .value("Date", point.date),
+                        x: .value("Period", point.label),
                         y: .value("Balance", point.value)
                     )
                     .interpolationMethod(.catmullRom)
                     .lineStyle(StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [AppTheme.cyan, AppTheme.purple],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
+                    .foregroundStyle(AppTheme.green)
 
                     PointMark(
-                        x: .value("Date", point.date),
+                        x: .value("Period", point.label),
                         y: .value("Balance", point.value)
                     )
-                    .symbolSize(70)
-                    .foregroundStyle(AppTheme.cyan)
-                    .annotation(position: .overlay) {
-                        Circle()
-                            .stroke(AppTheme.background, lineWidth: 2)
-                            .frame(width: 10, height: 10)
-                    }
+                    .symbolSize(45)
+                    .foregroundStyle(AppTheme.green)
                 }
                 .chartYScale(domain: scale.lower...scale.upper)
                 .chartYAxis {
                     AxisMarks(position: .leading, values: scale.marks) { value in
-                        AxisGridLine()
-                            .foregroundStyle(.clear)
-                        AxisTick()
-                            .foregroundStyle(.white.opacity(0.55))
+                        AxisGridLine().foregroundStyle(.clear)
+                        AxisTick().foregroundStyle(.clear)
                         AxisValueLabel {
                             if let number = value.as(Double.self) {
-                                Text(number.formatted(.number.precision(.fractionLength(0))))
+                                Text(moneyAxis(number))
                             }
                         }
-                        .foregroundStyle(.white.opacity(0.72))
+                        .foregroundStyle(AppTheme.secondaryText)
                         .font(.caption2)
                     }
                 }
                 .chartXAxis {
-                    AxisMarks(values: .automatic(desiredCount: 5)) { value in
-                        AxisGridLine()
-                            .foregroundStyle(.clear)
-                        AxisTick()
-                            .foregroundStyle(.white.opacity(0.5))
-                        AxisValueLabel {
-                            if let date = value.as(Date.self) {
-                                Text(axisLabel(for: date))
-                            }
-                        }
-                        .foregroundStyle(.white.opacity(0.72))
-                        .font(.caption2)
+                    AxisMarks(values: points.map(\.label)) {
+                        AxisGridLine().foregroundStyle(.clear)
+                        AxisTick().foregroundStyle(.clear)
+                        AxisValueLabel()
+                            .foregroundStyle(AppTheme.secondaryText)
+                            .font(.caption2)
                     }
                 }
-                .chartPlotStyle { plot in
-                    plot
-                        .background(.clear)
-                }
-                .frame(height: 190)
+                .chartPlotStyle { $0.background(.clear) }
+                .frame(height: 180)
+            } else {
+                chartEmptyState("No bankroll movement for this period.")
             }
-        }
-    }
-
-    private var categoryMenu: some View {
-        Menu {
-            Button {
-                selectedCategory = nil
-            } label: {
-                if selectedCategory == nil {
-                    Label("All Games", systemImage: "checkmark")
-                } else {
-                    Text("All Games")
-                }
-            }
-
-            ForEach(GameCategory.allCases) { category in
-                Button {
-                    selectedCategory = category
-                } label: {
-                    if selectedCategory == category {
-                        Label(category.title, systemImage: "checkmark")
-                    } else {
-                        Text(category.title)
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 7) {
-                Text(selectedCategory?.title ?? "All Games")
-                Image(systemName: "chevron.down")
-                    .font(.caption2.weight(.bold))
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.white.opacity(0.9))
-            .padding(.horizontal, 13)
-            .frame(height: 32)
-            .background(.white.opacity(0.16))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(.white.opacity(0.28))
-            }
-        }
-    }
-
-    private func axisLabel(for date: Date) -> String {
-        switch period {
-        case .week:
-            return "W\(Calendar.current.component(.weekOfMonth, from: date))"
-        case .month:
-            return date.formatted(.dateTime.month(.abbreviated))
         }
     }
 }
@@ -456,18 +677,18 @@ private struct ChartScale {
     static func roi(values: [Double]) -> ChartScale {
         let minimum = min(values.min() ?? 0, 0)
         let maximum = max(values.max() ?? 0, 0)
-        var lower = floor(minimum / 5) * 5
-        var upper = ceil(maximum / 5) * 5
+        var lower = floor(minimum / 10) * 10
+        var upper = ceil(maximum / 10) * 10
 
         if lower == upper {
-            lower -= 5
-            upper += 5
+            lower = min(lower, -10)
+            upper = max(upper, 30)
         }
 
         return ChartScale(
-            lower: lower,
-            upper: upper,
-            marks: strideValues(from: lower, through: upper, by: 5)
+            lower: min(lower, -10),
+            upper: max(upper, 30),
+            marks: strideValues(from: min(lower, -10), through: max(upper, 30), by: 10)
         )
     }
 
@@ -491,16 +712,11 @@ private struct ChartScale {
         let multiplier: Double
 
         switch normalized {
-        case ...1:
-            multiplier = 1
-        case ...2:
-            multiplier = 2
-        case ...3:
-            multiplier = 3
-        case ...5:
-            multiplier = 5
-        default:
-            multiplier = 10
+        case ...1: multiplier = 1
+        case ...2: multiplier = 2
+        case ...3: multiplier = 3
+        case ...5: multiplier = 5
+        default: multiplier = 10
         }
 
         return multiplier * magnitude
@@ -519,6 +735,30 @@ private struct ChartScale {
     }
 }
 
+private func categoryAnalyticsColor(_ category: GameCategory, isNegative: Bool = false) -> Color {
+    if isNegative { return category == .wheel ? AppTheme.purple : AppTheme.red }
+
+    switch category {
+    case .slots: return AppTheme.red
+    case .wheel: return AppTheme.purple
+    case .crash: return Color(red: 1, green: 0.41, blue: 0.22)
+    case .plinko: return AppTheme.pink
+    case .cards: return AppTheme.green
+    }
+}
+
+private func roundedPercentUpper(_ values: [Double]) -> Double {
+    let maximum = max(values.max() ?? 0, 0)
+    return max(15, ceil(maximum / 15) * 15)
+}
+
+private func moneyAxis(_ value: Double) -> String {
+    if value >= 1000 {
+        return "$" + (value / 1000).formatted(.number.precision(.fractionLength(1))) + "k"
+    }
+    return value.currencyText
+}
+
 @ViewBuilder
 private func chartEmptyState(_ message: String) -> some View {
     VStack(spacing: 10) {
@@ -531,5 +771,5 @@ private func chartEmptyState(_ message: String) -> some View {
             .multilineTextAlignment(.center)
     }
     .frame(maxWidth: .infinity)
-    .frame(height: 170)
+    .frame(height: 150)
 }

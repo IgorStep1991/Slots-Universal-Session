@@ -19,17 +19,16 @@ struct RootTabView: View {
             .tag(AppTab.history)
 
             NavigationStack {
-                GameEditorView()
-                    .id(store.createRequestID)
-            }
-            .tabItem { Label("Create", systemImage: "plus.circle.fill") }
-            .tag(AppTab.create)
-
-            NavigationStack {
                 InsightsView()
             }
             .tabItem { Label("Insights", systemImage: "chart.xyaxis.line") }
             .tag(AppTab.insights)
+
+            NavigationStack {
+                ResponsibleRulesView()
+            }
+            .tabItem { Label("Code", systemImage: "book") }
+            .tag(AppTab.code)
 
             NavigationStack {
                 ProfileView()

@@ -55,6 +55,15 @@ struct LibraryView: View {
             }
         }
         .navigationTitle("My Library")
+        .sheet(isPresented: Binding(
+            get: { store.isCreatingGame },
+            set: { store.isCreatingGame = $0 }
+        )) {
+            NavigationStack {
+                GameEditorView()
+                    .id(store.createRequestID)
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -411,6 +420,8 @@ struct GameEditorView: View {
             } else {
                 store.createRequestID = UUID()
                 store.selectedTab = .library
+                store.isCreatingGame = false
+                dismiss()
             }
         } catch {
             validationMessage = "The cover image could not be saved."

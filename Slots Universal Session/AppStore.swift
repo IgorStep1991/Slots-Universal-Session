@@ -11,6 +11,7 @@ final class AppStore {
     var selectedTab: AppTab = .library
     var presentedError: String?
     var createRequestID = UUID()
+    var isCreatingGame = false
 
     @ObservationIgnored
     @AppStorage("hasCompletedOnboarding") var hasCompletedOnboarding = false
@@ -28,7 +29,8 @@ final class AppStore {
 
     func beginCreatingGame() {
         createRequestID = UUID()
-        selectedTab = .create
+        selectedTab = .library
+        isCreatingGame = true
     }
 
     func save(game: GameProfile) {
